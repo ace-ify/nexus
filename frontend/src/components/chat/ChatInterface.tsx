@@ -13,6 +13,7 @@ import {
   Sparkles,
   Phone,
   Paperclip,
+  Users,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { cn } from "@/lib/utils";
@@ -165,13 +166,32 @@ function parseSchemeCards(content: string) {
     }
   }
 
+  // Extract FAMILY_MEMBER tags
+  const familyMembers: { name: string; relationship: string; gender: string; age: number }[] = [];
+  const familyRegex = /\[FAMILY_MEMBER:\s*({[^}]+})\]/g;
+  let fMatch;
+  while ((fMatch = familyRegex.exec(content)) !== null) {
+    try {
+      familyMembers.push(JSON.parse(fMatch[1]));
+    } catch {}
+  }
+
+  // Extract FAMILY_COMPLETE tag
+  let familyComplete: { primaryName?: string; totalMembers?: number } | null = null;
+  const fcMatch = content.match(/\[FAMILY_COMPLETE:\s*({[^}]+})\]/);
+  if (fcMatch) {
+    try { familyComplete = JSON.parse(fcMatch[1]); } catch {}
+  }
+
   const cleanContent = content
     .replace(/\[SCHEME_CARD:\s*{[^}]+}\]/g, "")
     .replace(/\[READY_TO_APPLY:[\s\S]*?\}\s*\]/g, "")
     .replace(/\[PROFILE_COMPLETE:[^\]]+\]/g, "")
+    .replace(/\[FAMILY_MEMBER:\s*{[^}]+}\]/g, "")
+    .replace(/\[FAMILY_COMPLETE:\s*{[^}]+}\]/g, "")
     .trim();
 
-  return { cleanContent, cards, readyToApply };
+  return { cleanContent, cards, readyToApply, familyMembers, familyComplete };
 }
 
 /* ── Sub-components ──────────────────────────────── */
@@ -536,18 +556,114 @@ export default function ChatInterface() {
     }
   }
 
-  function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  const [ocrLoading, setOcrLoading] = useState(false);
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const fileNames = Array.from(files).map((f) => f.name);
-    const label = fileNames.join(", ");
-    const msg =
-      language === "hi"
-        ? `मैंने ये दस्तावेज़ अपलोड किये हैं: ${label}`
-        : `I have uploaded these documents: ${label}`;
+    const file = files[0];
+    const isImage = file.type.startsWith("image/");
 
-    sendMessage(msg);
+    if (isImage) {
+      // OCR flow — extract data from document image
+      setOcrLoading(true);
+
+      const scanMsg = language === "hi"
+        ? `📄 दस्तावेज़ स्कैन किया जा रहा है: ${file.name}...`
+        : `📄 Scanning document: ${file.name}...`;
+
+      // Show scanning message immediately
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: Date.now().toString() + "-scan",
+          role: "system" as const,
+          content: scanMsg,
+          timestamp: new Date(),
+        },
+      ]);
+
+      try {
+        const formData = new FormData();
+        formData.append("image", file);
+
+        const res = await fetch("/api/ocr", {
+          method: "POST",
+          body: formData,
+        });
+
+        const result = await res.json();
+
+        if (res.ok && result.profile_fields) {
+          const p = result.profile_fields;
+          const docType = result.document_type?.replace(/_/g, " ") || "document";
+          const confidence = Math.round((result.confidence || 0) * 100);
+
+          // Build a natural message with extracted data
+          let extractedMsg: string;
+          if (language === "hi") {
+            const parts: string[] = [];
+            if (p.name) parts.push(`नाम: ${p.name}`);
+            if (p.age) parts.push(`उम्र: ${p.age}`);
+            if (p.gender) parts.push(`लिंग: ${p.gender === "Male" ? "पुरुष" : p.gender === "Female" ? "महिला" : p.gender}`);
+            if (p.state) parts.push(`राज्य: ${p.state}`);
+            if (p.district) parts.push(`जिला: ${p.district}`);
+            if (p.aadhaar) parts.push(`आधार: ${p.aadhaar}`);
+            if (p.category) parts.push(`श्रेणी: ${p.category}`);
+
+            extractedMsg = `मैंने अपना ${docType} अपलोड किया है। इसमें ये जानकारी है:\n${parts.join("\n")}\n\nये सही है, कृपया इसके आधार पर आगे बढ़ें।`;
+
+            if (p.family_members?.length) {
+              extractedMsg += `\n\nपरिवार के सदस्य:\n${p.family_members.map((m: { name: string; age: number; gender: string; relationship: string }) => `- ${m.name} (${m.age}, ${m.gender}, ${m.relationship})`).join("\n")}`;
+            }
+          } else {
+            const parts: string[] = [];
+            if (p.name) parts.push(`Name: ${p.name}`);
+            if (p.age) parts.push(`Age: ${p.age}`);
+            if (p.gender) parts.push(`Gender: ${p.gender}`);
+            if (p.state) parts.push(`State: ${p.state}`);
+            if (p.district) parts.push(`District: ${p.district}`);
+            if (p.aadhaar) parts.push(`Aadhaar: ${p.aadhaar}`);
+            if (p.category) parts.push(`Category: ${p.category}`);
+
+            extractedMsg = `I uploaded my ${docType} (${confidence}% confidence). Here's what it contains:\n${parts.join("\n")}\n\nThis is correct, please proceed based on this information.`;
+
+            if (p.family_members?.length) {
+              extractedMsg += `\n\nFamily members:\n${p.family_members.map((m: { name: string; age: number; gender: string; relationship: string }) => `- ${m.name} (${m.age}, ${m.gender}, ${m.relationship})`).join("\n")}`;
+            }
+          }
+
+          // Remove the scanning message and send the extracted data as a user message
+          setMessages((prev) => prev.filter((m) => !m.id.endsWith("-scan")));
+          sendMessage(extractedMsg);
+        } else {
+          // OCR failed — fall back to simple file name message
+          setMessages((prev) => prev.filter((m) => !m.id.endsWith("-scan")));
+          const fallbackMsg = language === "hi"
+            ? `मैंने ये दस्तावेज़ अपलोड किये हैं: ${file.name}`
+            : `I have uploaded these documents: ${file.name}`;
+          sendMessage(fallbackMsg);
+        }
+      } catch {
+        setMessages((prev) => prev.filter((m) => !m.id.endsWith("-scan")));
+        const fallbackMsg = language === "hi"
+          ? `मैंने ये दस्तावेज़ अपलोड किये हैं: ${file.name}`
+          : `I have uploaded these documents: ${file.name}`;
+        sendMessage(fallbackMsg);
+      } finally {
+        setOcrLoading(false);
+      }
+    } else {
+      // Non-image files — original behavior
+      const fileNames = Array.from(files).map((f) => f.name);
+      const label = fileNames.join(", ");
+      const msg =
+        language === "hi"
+          ? `मैंने ये दस्तावेज़ अपलोड किये हैं: ${label}`
+          : `I have uploaded these documents: ${label}`;
+      sendMessage(msg);
+    }
 
     // Reset so the same file can be re-uploaded
     e.target.value = "";
@@ -666,7 +782,7 @@ export default function ChatInterface() {
             <div className="max-w-3xl mx-auto w-full pb-8 pt-2">
               <AnimatePresence initial={false}>
                 {messages.map((msg) => {
-                  const { cleanContent, cards, readyToApply } = parseSchemeCards(msg.content);
+                  const { cleanContent, cards, readyToApply, familyMembers, familyComplete } = parseSchemeCards(msg.content);
                   const isUser = msg.role === "user";
 
                   return (
@@ -726,6 +842,49 @@ export default function ChatInterface() {
                               }}
                               language={language}
                             />
+                          )}
+
+                          {/* Family member badges */}
+                          {familyMembers.length > 0 && (
+                            <motion.div
+                              initial={{ opacity: 0, y: 8 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              className="mt-3 flex flex-wrap gap-2"
+                            >
+                              {familyMembers.map((member, i) => (
+                                <div
+                                  key={i}
+                                  className="flex items-center gap-2 px-3 py-2 rounded-xl bg-purple-500/5 border border-purple-500/10 text-xs"
+                                >
+                                  <Users className="w-3.5 h-3.5 text-purple-400" />
+                                  <span className="font-medium text-foreground/80">{member.name}</span>
+                                  <span className="text-muted-foreground/50">
+                                    {member.relationship} &middot; {member.age}y &middot; {member.gender}
+                                  </span>
+                                </div>
+                              ))}
+                            </motion.div>
+                          )}
+
+                          {/* Family complete summary */}
+                          {familyComplete && (
+                            <motion.div
+                              initial={{ opacity: 0, scale: 0.95 }}
+                              animate={{ opacity: 1, scale: 1 }}
+                              className="mt-3 p-4 rounded-xl border border-purple-500/20 bg-gradient-to-r from-purple-500/5 to-indigo-500/5"
+                            >
+                              <div className="flex items-center gap-2 text-purple-400 font-semibold text-sm mb-1">
+                                <Users className="w-4 h-4" />
+                                {language === "hi"
+                                  ? `${familyComplete.primaryName || ""} परिवार — ${familyComplete.totalMembers} सदस्य`
+                                  : `${familyComplete.primaryName || ""} Family — ${familyComplete.totalMembers} members`}
+                              </div>
+                              <div className="text-xs text-muted-foreground/60">
+                                {language === "hi"
+                                  ? "सभी सदस्यों के लिए योजनाएं खोजी जा रही हैं..."
+                                  : "Finding schemes for all family members..."}
+                              </div>
+                            </motion.div>
                           )}
 
                           {/* Actions — hover reveal */}
@@ -805,10 +964,11 @@ export default function ChatInterface() {
                 />
                 <button
                   onClick={() => fileInputRef.current?.click()}
-                  className="p-2 text-muted-foreground/40 hover:text-foreground hover:bg-white/[0.06] rounded-full transition-colors"
-                  title={language === "hi" ? "दस्तावेज़ अपलोड करें" : "Upload documents"}
+                  disabled={ocrLoading}
+                  className="p-2 text-muted-foreground/40 hover:text-foreground hover:bg-white/[0.06] rounded-full transition-colors disabled:opacity-50"
+                  title={language === "hi" ? (ocrLoading ? "स्कैन हो रहा है..." : "दस्तावेज़ अपलोड करें") : (ocrLoading ? "Scanning..." : "Upload documents")}
                 >
-                  <Paperclip className="w-4 h-4" />
+                  {ocrLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Paperclip className="w-4 h-4" />}
                 </button>
                 <button
                   className="p-2 text-muted-foreground/40 hover:text-foreground hover:bg-white/[0.06] rounded-full transition-colors"

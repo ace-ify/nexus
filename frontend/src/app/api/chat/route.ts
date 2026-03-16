@@ -21,6 +21,36 @@ function extractProfile(text: string): UserProfile | null {
 }
 
 /**
+ * Extract [FAMILY_MEMBER: {...}] tags from LLM response
+ */
+function extractFamilyMembers(text: string): (UserProfile & { name?: string; relationship?: string })[] {
+  const members: (UserProfile & { name?: string; relationship?: string })[] = [];
+  const regex = /\[FAMILY_MEMBER:\s*(\{[^}]+\})\]/g;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    try {
+      members.push(JSON.parse(match[1]));
+    } catch {
+      // skip malformed
+    }
+  }
+  return members;
+}
+
+/**
+ * Check for [FAMILY_COMPLETE: {...}] tag
+ */
+function extractFamilyComplete(text: string): { primaryName?: string; totalMembers?: number } | null {
+  const match = text.match(/\[FAMILY_COMPLETE:\s*(\{[^}]+\})\]/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Convert myScheme profile to local CitizenProfile for fallback matching
  */
 function toLocalProfile(profile: UserProfile): CitizenProfile {
@@ -43,6 +73,46 @@ function toLocalProfile(profile: UserProfile): CitizenProfile {
     bplCard: profile.isBpl,
     hasDisability: profile.disability,
   };
+}
+
+/**
+ * Search schemes for a single profile — tries myScheme API, falls back to local
+ */
+async function searchForProfile(
+  profile: UserProfile,
+  language: string
+): Promise<string> {
+  try {
+    const result = await searchSchemes(profile, { lang: language, size: 10 });
+    if (result.total > 0) {
+      let data = `${result.total} schemes found. Top matches:\n`;
+      data += result.schemes
+        .slice(0, 8)
+        .map(
+          (s, i) =>
+            `${i + 1}. ${s.schemeName} (${s.schemeShortTitle || s.slug}) — ${s.briefDescription?.slice(0, 120)}... | Benefit: ${s.benefitTypes || "Various"}`
+        )
+        .join("\n");
+      return data;
+    }
+    throw new Error("No results");
+  } catch {
+    // Fallback to local
+    const localProfile = toLocalProfile(profile);
+    const matched = matchSchemes(localProfile, schemes as Scheme[]);
+    if (matched.length > 0) {
+      let data = `${matched.length} schemes matched (local). Top:\n`;
+      data += matched
+        .slice(0, 6)
+        .map(
+          (m, i) =>
+            `${i + 1}. ${m.scheme.name} — ${m.scheme.description.slice(0, 100)} | Benefit: ${m.scheme.maxBenefit} | Score: ${m.eligibilityScore}%`
+        )
+        .join("\n");
+      return data;
+    }
+    return "No matching schemes found.";
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -88,69 +158,60 @@ export async function POST(req: NextRequest) {
     if (profile) {
       console.log("[Adhikaar] Profile detected, searching myScheme.gov.in:", profile);
 
-      let schemeData = "";
+      const extraContext = [];
+      if (profile.isBpl) extraContext.push("BPL card holder");
+      if (profile.isEconomicDistress) extraContext.push("in economic distress");
 
-      try {
-        // Try live myScheme.gov.in API
-        const result = await searchSchemes(profile, {
-          lang: language,
-          size: 15,
-        });
-
-        if (result.total > 0) {
-          // Add context about BPL/distress status for the LLM to prioritize
-          const extraContext = [];
-          if (profile.isBpl) extraContext.push("BPL card holder");
-          if (profile.isEconomicDistress) extraContext.push("in economic distress");
-
-          schemeData = `\n\n[SYSTEM: Live search results from myScheme.gov.in — ${result.total} schemes found for this profile.`;
-          if (extraContext.length > 0) {
-            schemeData += ` Note: User is ${extraContext.join(" and ")} — prioritize schemes for economically weaker sections.`;
-          }
-          schemeData += ` Top matches:\n`;
-          schemeData += result.schemes
-            .slice(0, 10)
-            .map(
-              (s, i) =>
-                `${i + 1}. ${s.schemeName} (${s.schemeShortTitle || s.slug}) — ${s.briefDescription?.slice(0, 150)}... | Ministry: ${s.nodalMinistryName} | Benefit: ${s.benefitTypes || "Various"} | Level: ${s.level}`
-            )
-            .join("\n");
-          schemeData += `\n\nPresent the top 5 most relevant schemes using [SCHEME_CARD] tags. Source: myScheme.gov.in (${result.total} total matches)]`;
-
-          console.log(`[Adhikaar] myScheme returned ${result.total} schemes`);
-        } else {
-          throw new Error("No results from myScheme API");
-        }
-      } catch (apiError) {
-        // Fallback to local static schemes
-        console.log("[Adhikaar] myScheme API failed, falling back to local data:", apiError);
-
-        const localProfile = toLocalProfile(profile);
-        const matched = matchSchemes(localProfile, schemes as Scheme[]);
-
-        if (matched.length > 0) {
-          schemeData = `\n\n[SYSTEM: Local scheme database results — ${matched.length} matches found:\n`;
-          schemeData += matched
-            .slice(0, 8)
-            .map(
-              (m, i) =>
-                `${i + 1}. ${m.scheme.name} — ${m.scheme.description} | Benefit: ${m.scheme.maxBenefit} | Eligibility: ${m.eligibilityScore}% | Documents needed: ${m.scheme.documentsRequired.join(", ")}`
-            )
-            .join("\n");
-          schemeData += `\n\nPresent the top 5 using [SCHEME_CARD] tags. When the user picks a scheme, list the exact documents they'll need from the "Documents needed" field above. Note: using local database (offline mode).]`;
-        }
+      const schemeResults = await searchForProfile(profile, language);
+      let schemeData = `\n\n[SYSTEM: Live search results from myScheme.gov.in for this citizen.`;
+      if (extraContext.length > 0) {
+        schemeData += ` Note: User is ${extraContext.join(" and ")} — prioritize schemes for economically weaker sections.`;
       }
+      schemeData += `\n${schemeResults}`;
+      schemeData += `\n\nPresent the top 5 most relevant schemes using [SCHEME_CARD] tags. After presenting, ask if they want to find schemes for family members too.]`;
 
-      if (schemeData) {
-        // Step 3: Feed scheme data back to LLM for a formatted response
-        const followUpMessages = [
-          ...chatMessages,
-          { role: "assistant" as const, content: response },
-          { role: "user" as const, content: schemeData },
-        ];
+      // Step 3: Feed scheme data back to LLM for a formatted response
+      const followUpMessages = [
+        ...chatMessages,
+        { role: "assistant" as const, content: response },
+        { role: "user" as const, content: schemeData },
+      ];
 
-        response = await chatWithLLM(followUpMessages, systemPrompt);
+      response = await chatWithLLM(followUpMessages, systemPrompt);
+    }
+
+    // Step 3b: Check for FAMILY_MEMBER tags — search for each family member
+    const familyMembers = extractFamilyMembers(response);
+    const familyComplete = extractFamilyComplete(response);
+
+    if (familyMembers.length > 0) {
+      console.log(`[Adhikaar] Family member detected: ${familyMembers.map(m => m.name).join(", ")}`);
+
+      // Search for each family member in parallel
+      const memberResults = await Promise.all(
+        familyMembers.map(async (member) => {
+          const results = await searchForProfile(member, language);
+          return { name: member.name || "Member", relationship: member.relationship || "", results };
+        })
+      );
+
+      let familyData = `\n\n[SYSTEM: Scheme search results for family members:\n`;
+      for (const mr of memberResults) {
+        familyData += `\n--- ${mr.name} (${mr.relationship}) ---\n${mr.results}\n`;
       }
+      familyData += `\nPresent results for each family member using [SCHEME_CARD] tags, grouped by member name. Show the total combined benefit for the whole family.]`;
+
+      const followUpMessages = [
+        ...chatMessages,
+        { role: "assistant" as const, content: response },
+        { role: "user" as const, content: familyData },
+      ];
+
+      response = await chatWithLLM(followUpMessages, systemPrompt);
+    } else if (familyComplete) {
+      // Family complete signal without new members in this message
+      // The LLM should summarize at this point
+      console.log(`[Adhikaar] Family complete: ${familyComplete.totalMembers} members`);
     }
 
     return NextResponse.json({ message: response });

@@ -16,6 +16,7 @@ from livekit.agents import (
     function_tool,
     room_io,
 )
+from google.genai import types as genai_types
 from livekit.plugins import google, noise_cancellation, silero
 
 logger = logging.getLogger("adhikaar-agent")
@@ -435,6 +436,16 @@ async def adhikaar_session(ctx: agents.JobContext):
     session = AgentSession(
         llm=google.realtime.RealtimeModel(
             voice="Puck",
+            # Tune Gemini's server-side turn detection to respond faster
+            # (default is too conservative → 15s delay)
+            realtime_input_config=genai_types.RealtimeInputConfig(
+                automatic_activity_detection=genai_types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=genai_types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=genai_types.EndSensitivity.END_SENSITIVITY_HIGH,
+                    silence_duration_ms=500,
+                    prefix_padding_ms=100,
+                ),
+            ),
         ),
         vad=ctx.proc.userdata["vad"],
     )
@@ -454,13 +465,21 @@ async def adhikaar_session(ctx: agents.JobContext):
         ),
     )
 
-    # Always production flow — greet and start conversation
-    await session.generate_reply(
-        instructions=(
-            "Greet the user warmly as Adhikaar AI. Say you help find government schemes. "
-            "Ask their name. If the user spoke Hindi, greet in Hindi. Keep it to 2 sentences."
-        )
+    # Greet the user — retry once if the realtime session isn't ready yet
+    greeting = (
+        "Greet the user warmly as Adhikaar AI. Say you help find government schemes. "
+        "Ask their name. If the user spoke Hindi, greet in Hindi. Keep it to 2 sentences."
     )
+    for attempt in range(3):
+        try:
+            await session.generate_reply(instructions=greeting)
+            break
+        except Exception as e:
+            if attempt < 2:
+                logging.warning(f"Greeting attempt {attempt+1} failed ({e}), retrying...")
+                await asyncio.sleep(1.5)
+            else:
+                logging.error(f"Greeting failed after 3 attempts: {e}")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { cn } from "@/lib/utils";
 import type { SupportedLanguage } from "@/lib/types";
 import { AgentAudioVisualizerAura } from "@/components/agent-audio-visualizer-aura";
+import { saveApplication, createApplicationFromResult } from "@/lib/applications";
 
 interface VoiceCallProps {
   onClose: () => void;
@@ -51,6 +52,37 @@ function CustomControlBar({
 
   // Fast Apply state — just tracks whether we've sent the message
   const [fastApplySent, setFastApplySent] = useState(false);
+  const savedRefsRef = useRef<Set<string>>(new Set());
+
+  // Watch agent messages for successful application references
+  useEffect(() => {
+    for (const msg of chatMessages) {
+      // Only look at agent messages (not local user)
+      if (msg.from?.isLocal) continue;
+      const text = msg.message;
+
+      // Match patterns like "Reference Number: ADH-xxx" or "reference number is ADH-xxx"
+      const refMatch = text.match(/(?:Reference\s*(?:Number|No\.?|#)\s*(?:is|:)\s*)([A-Z0-9-]+)/i);
+      if (refMatch && !savedRefsRef.current.has(refMatch[1])) {
+        const ref = refMatch[1];
+        savedRefsRef.current.add(ref);
+
+        // Try to extract scheme name from message
+        const schemeMatch = text.match(/(?:Applied for|applied for|scheme[:\s]+)([^.,(]+)/i);
+        const schemeName = schemeMatch?.[1]?.trim() || "Government Scheme";
+
+        // Try to extract benefit
+        const benefitMatch = text.match(/(?:Benefit|benefit)[:\s]+(₹[^\s.,]+(?:\/\w+)?)/i);
+
+        const app = createApplicationFromResult(
+          schemeName,
+          ref,
+          benefitMatch?.[1],
+        );
+        saveApplication(app);
+      }
+    }
+  }, [chatMessages]);
 
   const toggleMic = async () => {
     await localParticipant.setMicrophoneEnabled(!micEnabled);
